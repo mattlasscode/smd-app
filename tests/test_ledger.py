@@ -6,10 +6,9 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from ledger.db import Base
-from ledger.models import Transaction
-from ledger.reports import balance, months, spending
-from ledger.storage import import_csv, parse_amount, parse_date
+from ledger.db import Base, TransactionRow
+from ledger.reports import balances, net_by_month, spending_by_category
+from ledger.storage import import_csv, load_transactions, parse_amount, parse_date
 
 
 def _session(tmp_path):
@@ -46,7 +45,7 @@ def test_import_csv_skips_duplicates(tmp_path):
     # The second import finds the same rows and adds nothing.
     assert import_csv(session, str(csv_path)) == 2
     assert import_csv(session, str(csv_path)) == 0
-    count = len(session.scalars(select(Transaction)).all())
+    count = len(session.scalars(select(TransactionRow)).all())
     assert count == 2
     session.close()
 
@@ -64,20 +63,21 @@ def test_reports_return_decimal_totals(tmp_path):
     )
     session = _session(tmp_path)
     import_csv(session, str(csv_path))
+    rows = load_transactions(session)
 
-    balances = balance(session)
-    assert balances["checking"] == Decimal("17.50")
-    assert balances["savings"] == Decimal("30.00")
-    assert all(isinstance(total, Decimal) for total in balances.values())
+    totals = balances(rows)
+    assert totals["checking"] == Decimal("17.50")
+    assert totals["savings"] == Decimal("30.00")
+    assert all(isinstance(total, Decimal) for total in totals.values())
 
-    spent = spending(session)
-    # Transfers are not spending. Totals stay negative Decimals.
-    assert spent["housing"] == Decimal("-40.00")
-    assert spent["restaurants"] == Decimal("-12.50")
+    spent = spending_by_category(rows)
+    # Transfers are not spending. Totals are positive Decimals.
+    assert spent["housing"] == Decimal("40.00")
+    assert spent["restaurants"] == Decimal("12.50")
     assert "transfer" not in spent
     assert all(isinstance(total, Decimal) for total in spent.values())
 
-    by_month = months(session)
+    by_month = net_by_month(rows)
     assert by_month["2026-01"] == Decimal("87.50")
     assert by_month["2026-02"] == Decimal("-40.00")
     assert all(isinstance(total, Decimal) for total in by_month.values())

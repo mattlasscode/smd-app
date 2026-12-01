@@ -1,44 +1,20 @@
-"""SQLAlchemy tables for accounts and transactions."""
+"""The data the application works with."""
 
-from __future__ import annotations
-
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Date, ForeignKey, Numeric, String, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ledger.db import Base
+@dataclass(frozen=True)
+class Transaction:
+    """One movement of money in one account. Negative amounts are money going out.
 
+    `id` is the number the database gave it, or None if it is not stored yet.
+    """
 
-class Account(Base):
-    __tablename__ = "accounts"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String, unique=True)
-
-    transactions: Mapped[list[Transaction]] = relationship(back_populates="account")
-
-
-class Transaction(Base):
-    __tablename__ = "transactions"
-    __table_args__ = (
-        UniqueConstraint(
-            "date",
-            "account_id",
-            "description",
-            "category",
-            "amount",
-            name="uq_transaction",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    date: Mapped[date] = mapped_column(Date)
-    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"))
-    description: Mapped[str] = mapped_column(String)
-    category: Mapped[str] = mapped_column(String)
-    # Money is Numeric/Decimal, never float.
-    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
-
-    account: Mapped[Account] = relationship(back_populates="transactions")
+    date: date
+    account: str
+    description: str
+    category: str
+    amount: Decimal
+    id: int | None = None
