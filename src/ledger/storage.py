@@ -1,13 +1,15 @@
-"""Load CSV files and add new transactions."""
+"""Reading and writing transactions: the CSV file and the database."""
 
 import csv
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from ledger.models import Account, Transaction
+from ledger.db import Account, TransactionRow
+from ledger.models import Transaction
 
 
 def parse_amount(text: str) -> Decimal:
@@ -18,7 +20,7 @@ def parse_amount(text: str) -> Decimal:
         raise ValueError(f"Invalid amount: {text}") from exc
     if amount.as_tuple().exponent < -2:
         raise ValueError("Amount can have at most two decimal places.")
-    return amount
+    return amount.quantize(Decimal("0.01"))
 
 
 def parse_date(text: str) -> date:
@@ -28,82 +30,130 @@ def parse_date(text: str) -> date:
         raise ValueError(f"Invalid date: {text}. Use YYYY-MM-DD.") from exc
 
 
-def get_or_create_account(session, name: str) -> Account:
-    account = session.scalar(select(Account).where(Account.name == name))
+def read_csv(path: Path | str) -> list[Transaction]:
+    """Reads a CSV file with the columns of a Transaction, one row per transaction."""
+    with open(path, newline="") as f:
+        return [
+            Transaction(
+                date=parse_date(row["date"]),
+                account=row["account"].strip(),
+                description=row["description"].strip(),
+                category=row["category"].strip(),
+                amount=parse_amount(row["amount"]),
+            )
+            for row in csv.DictReader(f)
+        ]
+
+
+def find_account(session: Session, name: str) -> Account | None:
+    """The account with this name, or None if there is none."""
+    return session.scalars(select(Account).where(Account.name == name)).first()
+
+
+def get_or_create_account(session: Session, name: str) -> Account:
+    account = find_account(session, name)
     if account is None:
         account = Account(name=name)
         session.add(account)
+        # Flush so the new account has an id before we look for duplicate rows.
         session.flush()
     return account
 
 
-def get_account(session, name: str) -> Account:
-    account = session.scalar(select(Account).where(Account.name == name))
-    if account is None:
-        raise ValueError(
-            f"Unknown account: {name}. Import the CSV first, or use an existing name."
-        )
-    return account
-
-
-def import_csv(session, path: str) -> int:
-    """Insert rows from a CSV file. Skip rows that are already in the database."""
+def import_csv(session: Session, path: Path | str) -> int:
+    """Adds the transactions of a CSV file to the database. Returns how many new."""
     added = 0
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    for row in rows:
-        account = get_or_create_account(session, row["account"].strip())
-        amount = parse_amount(row["amount"])
-        tx_date = parse_date(row["date"])
-        description = row["description"].strip()
-        category = row["category"].strip()
+    for t in read_csv(path):
+        account = get_or_create_account(session, t.account)
         exists = session.scalar(
-            select(Transaction).where(
-                Transaction.date == tx_date,
-                Transaction.account_id == account.id,
-                Transaction.description == description,
-                Transaction.category == category,
-                Transaction.amount == amount,
+            select(TransactionRow).where(
+                TransactionRow.date == t.date,
+                TransactionRow.account_id == account.id,
+                TransactionRow.description == t.description,
+                TransactionRow.category == t.category,
+                TransactionRow.amount == t.amount,
             )
         )
         if exists is not None:
             continue
         session.add(
-            Transaction(
-                date=tx_date,
+            TransactionRow(
+                date=t.date,
                 account=account,
-                description=description,
-                category=category,
-                amount=amount,
+                description=t.description,
+                category=t.category,
+                amount=t.amount,
             )
         )
         added += 1
-    try:
-        session.commit()
-    except IntegrityError:
-        session.rollback()
-        raise
+    session.commit()
     return added
 
 
-def add_transaction(
-    session, account_name, amount_text, category, description, date_text=None
-):
-    """Add one transaction after checking the account and the amount."""
-    account = get_account(session, account_name)
-    amount = parse_amount(amount_text)
-    tx_date = parse_date(date_text) if date_text else date.today()
-    session.add(
-        Transaction(
-            date=tx_date,
-            account=account,
-            description=description,
-            category=category,
-            amount=amount,
-        )
+def to_transaction(row: TransactionRow) -> Transaction:
+    """The Transaction stored in one row of the table `transactions`."""
+    return Transaction(
+        date=row.date,
+        account=row.account.name,
+        description=row.description,
+        category=row.category,
+        amount=row.amount,
+        id=row.id,
     )
-    try:
-        session.commit()
-    except IntegrityError as exc:
-        session.rollback()
-        raise ValueError("That transaction is already in the database.") from exc
+
+
+def load_transactions(
+    session: Session, account: str | None = None, category: str | None = None
+) -> list[Transaction]:
+    """The transactions in the database, oldest first, of one account or category
+    if they are given."""
+    query = select(TransactionRow).order_by(TransactionRow.date, TransactionRow.id)
+    if account is not None:
+        query = query.join(Account).where(Account.name == account)
+    if category is not None:
+        query = query.where(TransactionRow.category == category)
+    return [to_transaction(row) for row in session.scalars(query)]
+
+
+def get_transaction(session: Session, transaction_id: int) -> Transaction | None:
+    """The transaction with this id, or None if there is none."""
+    row = session.get(TransactionRow, transaction_id)
+    if row is None:
+        return None
+    return to_transaction(row)
+
+
+def add_transaction(
+    session: Session,
+    account_name: str,
+    amount: Decimal,
+    category: str,
+    description: str,
+    day: date,
+) -> Transaction:
+    """Records one transaction in an existing account, and returns it with its id."""
+    account = find_account(session, account_name)
+    if account is None:
+        raise ValueError(f"there is no account called {account_name!r}")
+    if amount != round(amount, 2):
+        raise ValueError(f"{amount} has more than two decimals")
+    row = TransactionRow(
+        date=day,
+        account=account,
+        description=description,
+        category=category,
+        amount=amount,
+    )
+    session.add(row)
+    session.commit()
+    return to_transaction(row)
+
+
+def delete_transaction(session: Session, transaction_id: int) -> bool:
+    """Deletes the transaction with this id. Returns False if there is none."""
+    row = session.get(TransactionRow, transaction_id)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    return True

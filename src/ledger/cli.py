@@ -2,13 +2,20 @@
 
 import argparse
 import sys
+from datetime import date
 
 from rich.console import Console
 from rich.table import Table
 
-from ledger.db import get_session, init_db
-from ledger.reports import balance, months, spending
-from ledger.storage import add_transaction, import_csv
+from ledger.db import create_tables, get_session
+from ledger.reports import balances, net_by_month, spending_by_category
+from ledger.storage import (
+    add_transaction,
+    import_csv,
+    load_transactions,
+    parse_amount,
+    parse_date,
+)
 
 
 def main() -> None:
@@ -37,38 +44,39 @@ def main() -> None:
     )
 
     args = parser.parse_args()
-    init_db()
-    session = get_session()
-    try:
-        if args.command == "import":
-            added = import_csv(session, args.file)
-            print(f"Imported {added} new transaction(s) from {args.file}.")
-        elif args.command == "balance":
-            for account, total in balance(session).items():
-                print(f"{account:<10} {total:>10}")
-        elif args.command == "months":
-            for month, total in months(session).items():
-                print(f"{month:<10} {total:>10}")
-        elif args.command == "spending":
-            table = Table(title="Spending by category")
-            table.add_column("Category")
-            table.add_column("EUR", justify="right")
-            for category, total in spending(session).items():
-                table.add_row(category, f"{-total:,.2f}")
-            Console().print(table)
-        elif args.command == "add":
-            add_transaction(
-                session,
-                args.account,
-                args.amount,
-                args.category,
-                args.description,
-                args.date,
-            )
-            print("Transaction added.")
-    except (ValueError, FileNotFoundError, OSError) as exc:
-        print(exc, file=sys.stderr)
-        session.rollback()
-        raise SystemExit(1) from exc
-    finally:
-        session.close()
+    create_tables()
+    with get_session() as session:
+        try:
+            if args.command == "import":
+                added = import_csv(session, args.file)
+                print(f"Imported {added} new transaction(s) from {args.file}.")
+            elif args.command == "balance":
+                for account, total in balances(load_transactions(session)).items():
+                    print(f"{account:<10} {total:>10}")
+            elif args.command == "months":
+                for month, total in net_by_month(load_transactions(session)).items():
+                    print(f"{month:<10} {total:>10}")
+            elif args.command == "spending":
+                table = Table(title="Spending by category")
+                table.add_column("Category")
+                table.add_column("EUR", justify="right")
+                for category, total in spending_by_category(
+                    load_transactions(session)
+                ).items():
+                    table.add_row(category, f"{total:,.2f}")
+                Console().print(table)
+            elif args.command == "add":
+                tx_date = parse_date(args.date) if args.date else date.today()
+                add_transaction(
+                    session,
+                    args.account,
+                    parse_amount(args.amount),
+                    args.category,
+                    args.description,
+                    tx_date,
+                )
+                print("Transaction added.")
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            session.rollback()
+            raise SystemExit(1) from exc
